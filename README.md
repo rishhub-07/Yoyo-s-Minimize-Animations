@@ -5,11 +5,8 @@ A premium Windhawk mod that introduces advanced window deformation, mesh implosi
 ## ✨ Features
 
 - **True Genie Effect:** A faithful mathematical recreation of the classic macOS hourglass minimize funnel.
-- **Suck Effect:** An aggressive, sharp, vacuum-like implosion transition.
 - **Cloth Ripple:** A custom kinetic sequence that simulates fabric being pulled via physics string equations.
-- **CRT Close Animation:** A centered horizontal collapse sequence simulating a retro TV tube powering off.
 - **Perfect Handoff Sync:** Utilizes Win32 event synchronization to eliminate multi-threading visual blinks.
-- **Full Multi-Monitor Support:** Dynamically shifts viewports based on monitor boundaries.
 
 ## 🚀 How to Install
 
