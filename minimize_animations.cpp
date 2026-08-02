@@ -1,25 +1,38 @@
 // ==WindhawkMod==
-// @id              macos-minimize-animation-fork-upgraded
-// @name            Animations Mod - Upgraded
-// @description     Smooth macOS-style genie & Cloth Ripple animations for minimize and restore (open).
-// @version         3.0.0
-// @author          yoyomai
-// @include         *
+// @id            macos-minimize-animation-fork-upgraded2
+// @name          Animations Mod - Upgraded2
+// @description   Smooth macOS-style genie, Cloth Ripple, & Origami Fold animations.
+// @version       3.7.0
+// @author        Yoyomai
+// @include       *
 // @compilerOptions -ldwmapi -lgdi32
-// @license         MIT
+// @license       MIT
 // ==/WindhawkMod==
 
 // ==WindhawkModSettings==
 /*
-- anim_style: 0
+- minimize_anim_style: 3
   $name: Minimize Animation Style
-  $description: Choose the visual effect.
+  $description: Choose the visual effect for minimizing a window.
   $options:
     - 0: macOS Genie (Flows down to the taskbar icon)
-    - 1: Cloth Ripple (Silk ripple that implodes to center)
+    - 1: Cloth Ripple (Your original implementation)
+    - 2: Wobbly Cloth Ripple (The jiggly/wavy DIB effect)
+    - 3: Origami Fold (Clean V-Crease geometric fold)
+- restore_anim_style: 3
+  $name: Restore Animation Style
+  $description: Choose the visual effect for restoring (unminimizing) a window.
+  $options:
+    - 0: macOS Genie (Flows down to the taskbar icon)
+    - 1: Cloth Ripple (Your original implementation)
+    - 2: Wobbly Cloth Ripple (The jiggly/wavy DIB effect)
+    - 3: Origami Fold (Clean V-Crease geometric fold)
 - duration_ms: 450
-  $name: Animation duration (ms)
-  $description: How long the animation lasts. Clamped to 50-2000.
+  $name: Minimize Animation Duration (ms)
+  $description: How long the minimize animation lasts. Clamped to 50-2000.
+- restore_duration_ms: 450
+  $name: Restore Animation Duration (ms)
+  $description: How long the restore (unminimize) animation lasts. Clamped to 50-2000.
 - open_animation: true
   $name: Animate window restore (open)
   $description: Play the reverse animation when a window is restored from the taskbar.
@@ -89,8 +102,10 @@ std::unordered_set<HWND> g_AnimActive;
 std::mutex g_CacheMutex;
 
 // --- SETTINGS ---
-std::atomic<int> g_animStyle{0}; // 0 = Genie, 1 = Cloth Ripple
+std::atomic<int> g_minimizeAnimStyle{3}; 
+std::atomic<int> g_restoreAnimStyle{3}; 
 std::atomic<int> g_durationMs{450};
+std::atomic<int> g_restoreDurationMs{450};
 std::atomic<bool> g_openAnimation{true};
 std::atomic<bool> g_launchAnimation{false};
 std::atomic<bool> g_multiMonitor{false};
@@ -99,13 +114,22 @@ std::atomic<bool> g_unloading{false};
 std::atomic<int>  g_workerCount{0};
 
 void MacGenieLoadSettings() {
-    int style = Wh_GetIntSetting(L"anim_style");
-    g_animStyle.store(style, std::memory_order_relaxed);
+    int min_style = Wh_GetIntSetting(L"minimize_anim_style");
+    g_minimizeAnimStyle.store(min_style, std::memory_order_relaxed);
+    
+    int res_style = Wh_GetIntSetting(L"restore_anim_style");
+    g_restoreAnimStyle.store(res_style, std::memory_order_relaxed);
     
     int ms = Wh_GetIntSetting(L"duration_ms");
     if (ms < 50) ms = 50;
     if (ms > 2000) ms = 2000;
     g_durationMs.store(ms, std::memory_order_relaxed);
+
+    int r_ms = Wh_GetIntSetting(L"restore_duration_ms");
+    if (r_ms < 50) r_ms = 50;
+    if (r_ms > 2000) r_ms = 2000;
+    g_restoreDurationMs.store(r_ms, std::memory_order_relaxed);
+
     g_openAnimation.store(Wh_GetIntSetting(L"open_animation") != 0, std::memory_order_relaxed);
     g_launchAnimation.store(Wh_GetIntSetting(L"launch_animation") != 0, std::memory_order_relaxed);
     g_multiMonitor.store(Wh_GetIntSetting(L"multi_monitor") != 0, std::memory_order_relaxed);
@@ -160,13 +184,232 @@ static bool MacGenieIsLaunchWindow(HWND hWnd) {
     return MacGenieShouldAnimate(hWnd); 
 }
 
-// Math helper for Cloth Ripple
 float EaseInOutCubic(float t) {
     return t < 0.5f ? 4.0f * t * t * t : 1.0f - pow(-2.0f * t + 2.0f, 3.0f) / 2.0f;
 }
 
 // -------------------------------------------------------------------------
-// ENGINE 1: True Genie Animation (Pixel-Perfect DIB Warp)
+// ENGINE 3: Origami Fold (Inverse-Mapped V-Crease)
+// -------------------------------------------------------------------------
+DWORD WINAPI OrigamiFoldAnimThread(LPVOID lpParam) {
+    MacGenieAnimData* data = (MacGenieAnimData*)lpParam;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+
+    const int W = data->width;
+    const int H = data->height;
+    
+    int boundLeft = data->monRect.left;
+    int boundTop = data->monRect.top;
+    int boundW = data->monRect.right - data->monRect.left;
+    int boundH = data->monRect.bottom - data->monRect.top;
+
+    HWND hGhost = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_TRANSPARENT,
+        L"STATIC", NULL, WS_POPUP,
+        boundLeft, boundTop, boundW, boundH, 
+        NULL, NULL, NULL, NULL
+    );
+
+    HDC hScreenDC = GetDC(NULL);
+    HDC hSrcDC = CreateCompatibleDC(hScreenDC);
+    HBITMAP hOldSrc = (HBITMAP)SelectObject(hSrcDC, data->hBitmap);
+
+    // Grab pristine DIB source
+    BITMAPINFO sbmi = {0};
+    sbmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    sbmi.bmiHeader.biWidth = W;
+    sbmi.bmiHeader.biHeight = -H; 
+    sbmi.bmiHeader.biPlanes = 1;
+    sbmi.bmiHeader.biBitCount = 32;
+    sbmi.bmiHeader.biCompression = BI_RGB;
+    BYTE* srcBits = NULL;
+    HBITMAP hSrcDib = CreateDIBSection(hScreenDC, &sbmi, DIB_RGB_COLORS, (void**)&srcBits, NULL, 0);
+    HDC hSrcDibDC = CreateCompatibleDC(hScreenDC);
+    HBITMAP hOldSrcDib = (HBITMAP)SelectObject(hSrcDibDC, hSrcDib);
+    BitBlt(hSrcDibDC, 0, 0, W, H, hSrcDC, 0, 0, SRCCOPY);
+    GdiFlush();
+    const int srcStride = W * 4;
+
+    // Create DIB canvas
+    BITMAPINFO bmi = {0};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = boundW;
+    bmi.bmiHeader.biHeight = -boundH;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    BYTE* pBits = NULL;
+    HBITMAP hCanvas = CreateDIBSection(hScreenDC, &bmi, DIB_RGB_COLORS, (void**)&pBits, NULL, 0);
+    HDC hCanvasDC = CreateCompatibleDC(hScreenDC);
+    HBITMAP hOldCanvas = (HBITMAP)SelectObject(hCanvasDC, hCanvas);
+    const int canvasStride = boundW * 4;
+    const size_t canvasBytes = (size_t)boundW * 4 * boundH;
+
+    const double totalMs = data->isRising ? 
+        (double)g_restoreDurationMs.load(std::memory_order_relaxed) : 
+        (double)g_durationMs.load(std::memory_order_relaxed);
+
+    LARGE_INTEGER qpcFreq, qpcStart, qpcNow;
+    QueryPerformanceFrequency(&qpcFreq);
+    QueryPerformanceCounter(&qpcStart);
+
+    BOOL firstFrame = TRUE;
+    const float PI = 3.14159265f;
+    const float origCenterX = (float)data->targetRect.left + (W / 2.0f);
+    const float origTop = (float)data->targetRect.top;
+    const float dockXf = (float)data->targetDockX;
+    const float dockYf = (float)data->monRect.bottom;
+
+    for (;;) {
+        QueryPerformanceCounter(&qpcNow);
+        double elapsedMs = (qpcNow.QuadPart - qpcStart.QuadPart) * 1000.0 / qpcFreq.QuadPart;
+        BOOL lastFrame = (elapsedMs >= totalMs);
+        float progress = lastFrame ? 1.0f : (float)(elapsedMs / totalMs);
+        float tt = data->isRising ? (1.0f - progress) : progress;
+
+        float fade = 1.0f;
+        if (tt > 0.85f) fade = (1.0f - tt) / 0.15f;
+        if (fade < 0.0f) fade = 0.0f;
+        if (fade > 1.0f) fade = 1.0f;
+
+        memset(pBits, 0, canvasBytes);
+
+        float e = EaseInOutCubic(tt);
+        
+        // Squeeze width faster than linear motion to emulate a real fold
+        float widthScale = 1.0f - powf(e, 0.7f);
+        float curW = (float)W * widthScale;
+        if (curW < 2.0f) curW = 2.0f;
+
+        float XC = origCenterX + (dockXf - origCenterX) * e;
+        float XL = XC - curW * 0.5f;
+        float XR = XC + curW * 0.5f;
+
+        float YTop = origTop + (dockYf - origTop) * e;
+        float YBot = YTop + ((float)H * (1.0f - e));
+        float curH = YBot - YTop;
+        if (curH < 1.0f) curH = 1.0f;
+
+        // V-crease depth peaks at mid animation
+        float dip = (float)H * 0.35f * sinf(e * PI);
+        
+        // Dynamic cinematic shading
+        float leftShadow = 1.0f - 0.1f * sinf(e * PI);
+        float rightShadow = 1.0f - 0.45f * sinf(e * PI);
+
+        int drawMinX = (int)XL - boundLeft - 1;
+        int drawMaxX = (int)XR - boundLeft + 1;
+        int drawMinY = (int)YTop - boundTop - 1;
+        int drawMaxY = (int)(YBot + dip) - boundTop + 1;
+
+        if (drawMinX < 0) drawMinX = 0;
+        if (drawMaxX > boundW) drawMaxX = boundW;
+        if (drawMinY < 0) drawMinY = 0;
+        if (drawMaxY > boundH) drawMaxY = boundH;
+
+        float invLeftW = 1.0f / ((XC - XL) > 0.1f ? (XC - XL) : 0.1f);
+        float invRightW = 1.0f / ((XR - XC) > 0.1f ? (XR - XC) : 0.1f);
+        float invCurH = 1.0f / curH;
+
+        for (int yC = drawMinY; yC < drawMaxY; ++yC) {
+            float screenY = (float)(yC + boundTop);
+            BYTE* dstRowPtr = pBits + (size_t)yC * canvasStride;
+
+            for (int xC = drawMinX; xC < drawMaxX; ++xC) {
+                float screenX = (float)(xC + boundLeft);
+                
+                float u = -1.0f;
+                float v = -1.0f;
+                float currentDip = 0.0f;
+                float shadow = 1.0f;
+
+                if (screenX >= XL && screenX < XC) {
+                    float localU = (screenX - XL) * invLeftW; 
+                    u = localU * 0.5f;
+                    currentDip = dip * localU;
+                    v = (screenY - YTop - currentDip) * invCurH;
+                    shadow = leftShadow;
+                } else if (screenX >= XC && screenX <= XR) {
+                    float localU = (screenX - XC) * invRightW; 
+                    u = 0.5f + localU * 0.5f;
+                    currentDip = dip * (1.0f - localU);
+                    v = (screenY - YTop - currentDip) * invCurH;
+                    shadow = rightShadow;
+                }
+
+                if (u >= 0.0f && u < 1.0f && v >= 0.0f && v < 1.0f) {
+                    int srcX = (int)(u * (float)W);
+                    int srcY = (int)(v * (float)H);
+                    
+                    if (srcX >= 0 && srcX < W && srcY >= 0 && srcY < H) {
+                        const BYTE* sp = srcBits + (size_t)srcY * srcStride + (size_t)srcX * 4;
+                        BYTE* dp = dstRowPtr + (size_t)xC * 4;
+
+                        dp[0] = (BYTE)(sp[0] * shadow);
+                        dp[1] = (BYTE)(sp[1] * shadow);
+                        dp[2] = (BYTE)(sp[2] * shadow);
+                        dp[3] = 255;
+                    }
+                }
+            }
+        }
+
+        POINT ptDst = { boundLeft, boundTop };
+        SIZE  sz    = { boundW, boundH };
+        POINT ptSrc = { 0, 0 };
+        BLENDFUNCTION bf = { AC_SRC_OVER, 0, (BYTE)(255.0f * fade), AC_SRC_ALPHA };
+        
+        UpdateLayeredWindow(hGhost, hScreenDC, &ptDst, &sz, hCanvasDC, &ptSrc, 0, &bf, ULW_ALPHA);
+
+        if (firstFrame) ShowWindow(hGhost, SW_SHOWNOACTIVATE);
+        if (lastFrame || g_unloading.load(std::memory_order_relaxed)) break;
+        DwmFlush();
+
+        if (firstFrame) {
+            firstFrame = FALSE;
+            if (data->hFirstFrameShown) SetEvent(data->hFirstFrameShown);
+        }
+    }
+
+    if (data->isRising) {
+        if (data->hiddenByCloak) {
+            MacGenieSetCloak(data->hRealWnd, FALSE);
+        } else {
+            SetLayeredWindowAttributes(data->hRealWnd, 0, 255, LWA_ALPHA);
+            if (!(data->originalExStyle & WS_EX_LAYERED)) {
+                SetWindowLongPtrW(data->hRealWnd, GWL_EXSTYLE, data->originalExStyle);
+            }
+        }
+    }
+    MacGenieSetDwmTransitions(data->hRealWnd, TRUE);
+
+    SelectObject(hCanvasDC, hOldCanvas);
+    SelectObject(hSrcDibDC, hOldSrcDib);
+    SelectObject(hSrcDC, hOldSrc);
+    DeleteObject(hCanvas);
+    DeleteObject(hSrcDib);
+    DeleteObject(data->hBitmap);
+    DeleteDC(hCanvasDC);
+    DeleteDC(hSrcDibDC);
+    DeleteDC(hSrcDC);
+    ReleaseDC(NULL, hScreenDC);
+    DestroyWindow(hGhost);
+
+    if (data->hFirstFrameShown) {
+        SetEvent(data->hFirstFrameShown);
+        CloseHandle(data->hFirstFrameShown);
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_CacheMutex);
+        g_AnimActive.erase(data->hRealWnd);
+    }
+    delete data;
+    g_workerCount.fetch_sub(1, std::memory_order_release);
+    return 0;
+}
+
+// -------------------------------------------------------------------------
+// ENGINE 0: True Genie Animation (Pixel-Perfect DIB Warp)
 // -------------------------------------------------------------------------
 DWORD WINAPI MacGenieAnimThread(LPVOID lpParam) {
     MacGenieAnimData* data = (MacGenieAnimData*)lpParam;
@@ -243,7 +486,10 @@ DWORD WINAPI MacGenieAnimThread(LPVOID lpParam) {
 
     const float SPREAD = 0.65f;
     const size_t canvasBytes = (size_t)boundW * 4 * boundH;
-    const double totalMs = (double)g_durationMs.load(std::memory_order_relaxed);
+    
+    const double totalMs = data->isRising ? 
+        (double)g_restoreDurationMs.load(std::memory_order_relaxed) : 
+        (double)g_durationMs.load(std::memory_order_relaxed);
 
     auto morphAt = [&](float v, float tt) -> float {
         float m = tt * (1.0f + SPREAD) - (1.0f - v) * SPREAD;
@@ -386,9 +632,9 @@ DWORD WINAPI MacGenieAnimThread(LPVOID lpParam) {
 }
 
 // -------------------------------------------------------------------------
-// ENGINE 2: Cloth Ripple Animation (GDI Canvas Warp)
+// ENGINE 1: Cloth Ripple (Original GDI Implementation)
 // -------------------------------------------------------------------------
-DWORD WINAPI ClothRippleAnimThread(LPVOID lpParam) {
+DWORD WINAPI OriginalClothRippleAnimThread(LPVOID lpParam) {
     MacGenieAnimData* data = (MacGenieAnimData*)lpParam;
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 
@@ -397,7 +643,6 @@ DWORD WINAPI ClothRippleAnimThread(LPVOID lpParam) {
     const int origLeft = data->targetRect.left;
     const int origTop  = data->targetRect.top;
     const int origCenterX = origLeft + (W / 2);
-    const int origCenterY = origTop + (H / 2);
 
     int monLeft = data->monRect.left;
     int monTop = data->monRect.top;
@@ -422,7 +667,9 @@ DWORD WINAPI ClothRippleAnimThread(LPVOID lpParam) {
     COLORREF colorKey = RGB(255, 0, 255); 
     HBRUSH bgBrush = CreateSolidBrush(colorKey);
 
-    const double totalMs = (double)g_durationMs.load(std::memory_order_relaxed);
+    const double totalMs = data->isRising ? 
+        (double)g_restoreDurationMs.load(std::memory_order_relaxed) : 
+        (double)g_durationMs.load(std::memory_order_relaxed);
 
     LARGE_INTEGER qpcFreq, qpcStart, qpcNow;
     QueryPerformanceFrequency(&qpcFreq);
@@ -437,7 +684,6 @@ DWORD WINAPI ClothRippleAnimThread(LPVOID lpParam) {
         BOOL lastFrame = (elapsedMs >= totalMs);
         float progress = lastFrame ? 1.0f : (float)(elapsedMs / totalMs);
 
-        // Reverse time for restore/unminimize
         float tt = data->isRising ? (1.0f - progress) : progress;
 
         float alphaFloat = 1.0f;
@@ -479,7 +725,6 @@ DWORD WINAPI ClothRippleAnimThread(LPVOID lpParam) {
             int nextDestY = topY + (int)(((float)(i + 1) / (float)(NUM_SLICES - 1)) * curH);
             int destH = std::max(1, nextDestY - destY);
 
-            // Implodes securely to the center of the original window bounds
             int destX = origCenterX - (int)(sliceWidth / 2.0f);
 
             int srcY = (int)(v * H);
@@ -547,6 +792,197 @@ DWORD WINAPI ClothRippleAnimThread(LPVOID lpParam) {
         CloseHandle(data->hFirstFrameShown);
     }
 
+    {
+        std::lock_guard<std::mutex> lock(g_CacheMutex);
+        g_AnimActive.erase(data->hRealWnd);
+    }
+    delete data;
+    g_workerCount.fetch_sub(1, std::memory_order_release);
+    return 0;
+}
+
+
+// -------------------------------------------------------------------------
+// ENGINE 2: Wobbly Jiggly Cloth (DIB-based w/ Lighting)
+// -------------------------------------------------------------------------
+DWORD WINAPI WobblyClothAnimThread(LPVOID lpParam) {
+    MacGenieAnimData* data = (MacGenieAnimData*)lpParam;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+
+    const int W = data->width;
+    const int H = data->height;
+    
+    int boundLeft = data->monRect.left;
+    int boundTop = data->monRect.top;
+    int boundW = data->monRect.right - data->monRect.left;
+    int boundH = data->monRect.bottom - data->monRect.top;
+
+    HWND hGhost = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_TRANSPARENT,
+        L"STATIC", NULL, WS_POPUP,
+        boundLeft, boundTop, boundW, boundH, 
+        NULL, NULL, NULL, NULL
+    );
+
+    HDC hScreenDC = GetDC(NULL);
+    HDC hSrcDC = CreateCompatibleDC(hScreenDC);
+    HBITMAP hOldSrc = (HBITMAP)SelectObject(hSrcDC, data->hBitmap);
+
+    BITMAPINFO sbmi = {0};
+    sbmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    sbmi.bmiHeader.biWidth = W;
+    sbmi.bmiHeader.biHeight = -H; 
+    sbmi.bmiHeader.biPlanes = 1;
+    sbmi.bmiHeader.biBitCount = 32;
+    sbmi.bmiHeader.biCompression = BI_RGB;
+    BYTE* srcBits = NULL;
+    HBITMAP hSrcDib = CreateDIBSection(hScreenDC, &sbmi, DIB_RGB_COLORS, (void**)&srcBits, NULL, 0);
+    HDC hSrcDibDC = CreateCompatibleDC(hScreenDC);
+    HBITMAP hOldSrcDib = (HBITMAP)SelectObject(hSrcDibDC, hSrcDib);
+    BitBlt(hSrcDibDC, 0, 0, W, H, hSrcDC, 0, 0, SRCCOPY);
+    GdiFlush();
+    const int srcStride = W * 4;
+
+    BITMAPINFO bmi = {0};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = boundW;
+    bmi.bmiHeader.biHeight = -boundH;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    BYTE* pBits = NULL;
+    HBITMAP hCanvas = CreateDIBSection(hScreenDC, &bmi, DIB_RGB_COLORS, (void**)&pBits, NULL, 0);
+    HDC hCanvasDC = CreateCompatibleDC(hScreenDC);
+    HBITMAP hOldCanvas = (HBITMAP)SelectObject(hCanvasDC, hCanvas);
+    const int canvasStride = boundW * 4;
+    const size_t canvasBytes = (size_t)boundW * 4 * boundH;
+
+    const double totalMs = data->isRising ? 
+        (double)g_restoreDurationMs.load(std::memory_order_relaxed) : 
+        (double)g_durationMs.load(std::memory_order_relaxed);
+
+    LARGE_INTEGER qpcFreq, qpcStart, qpcNow;
+    QueryPerformanceFrequency(&qpcFreq);
+    QueryPerformanceCounter(&qpcStart);
+
+    BOOL firstFrame = TRUE;
+    const float PI = 3.14159265f;
+    const float folds = 1.5f; 
+    const int origCenterX = data->targetRect.left + (W / 2) - boundLeft;
+
+    for (;;) {
+        QueryPerformanceCounter(&qpcNow);
+        double elapsedMs = (qpcNow.QuadPart - qpcStart.QuadPart) * 1000.0 / qpcFreq.QuadPart;
+        BOOL lastFrame = (elapsedMs >= totalMs);
+        float progress = lastFrame ? 1.0f : (float)(elapsedMs / totalMs);
+        float tt = data->isRising ? (1.0f - progress) : progress;
+
+        float fade = 1.0f;
+        if (tt > 0.7f) fade = (1.0f - tt) / 0.3f;
+        if (fade < 0.0f) fade = 0.0f;
+        if (fade > 1.0f) fade = 1.0f;
+
+        memset(pBits, 0, canvasBytes);
+
+        float easeBox = EaseInOutCubic(tt);
+        float amplitude = sin(tt * PI) * 0.1f * W;
+        float phase = tt * PI * 2.0f; 
+        
+        int topY = data->targetRect.top - boundTop + (int)((H / 2.0f) * easeBox);
+        int bottomY = (data->targetRect.top - boundTop + H) - (int)((H / 2.0f) * easeBox);
+        if (topY > bottomY) std::swap(topY, bottomY);
+        int curH = std::max(1, bottomY - topY);
+
+        for (int yC = topY; yC < bottomY; ++yC) {
+            if (yC < 0 || yC >= boundH) continue;
+            float v = (float)(yC - topY) / (float)curH; 
+            
+            float slope = cos(v * PI * folds - phase);
+            float shadowIntensity = 0.3f * sin(tt * PI);
+            float lightMult = 1.0f + (slope * shadowIntensity);
+
+            float distFromCenter = fabsf(v - 0.5f) * 2.0f;
+            float pull = pow(tt, 1.0f + distFromCenter * 1.5f);
+            float sliceWidth = W * (1.0f - pull);
+            if (sliceWidth < 2.0f) sliceWidth = 2.0f;
+
+            float waveOffset = sin(v * PI * folds - phase) * amplitude * (1.0f - distFromCenter * 0.5f);
+            int destLeft = origCenterX - (int)(sliceWidth / 2.0f) + (int)waveOffset;
+            int destRight = destLeft + (int)sliceWidth;
+
+            int srcRow = (int)(v * (float)H);
+            if (srcRow < 0) srcRow = 0;
+            if (srcRow >= H) srcRow = H - 1;
+            const BYTE* srcRowPtr = srcBits + (size_t)srcRow * srcStride;
+            BYTE* dstRowPtr = pBits + (size_t)yC * canvasStride;
+
+            float invW = (float)W / sliceWidth;
+
+            for (int xC = std::max(0, destLeft); xC < std::min(boundW, destRight); ++xC) {
+                float u = (float)(xC - destLeft) * invW;
+                int srcX = (int)u;
+                if (srcX < 0) srcX = 0;
+                if (srcX >= W) srcX = W - 1;
+
+                const BYTE* sp = srcRowPtr + (size_t)srcX * 4;
+                BYTE* dp = dstRowPtr + (size_t)xC * 4;
+
+                int b = (int)(sp[0] * lightMult);
+                int g = (int)(sp[1] * lightMult);
+                int r = (int)(sp[2] * lightMult);
+
+                dp[0] = (BYTE)std::min(255, std::max(0, b));
+                dp[1] = (BYTE)std::min(255, std::max(0, g));
+                dp[2] = (BYTE)std::min(255, std::max(0, r));
+                dp[3] = 255; 
+            }
+        }
+
+        POINT ptDst = { boundLeft, boundTop };
+        SIZE  sz    = { boundW, boundH };
+        POINT ptSrc = { 0, 0 };
+        BLENDFUNCTION bf = { AC_SRC_OVER, 0, (BYTE)(255.0f * fade), AC_SRC_ALPHA };
+        
+        UpdateLayeredWindow(hGhost, hScreenDC, &ptDst, &sz, hCanvasDC, &ptSrc, 0, &bf, ULW_ALPHA);
+
+        if (firstFrame) ShowWindow(hGhost, SW_SHOWNOACTIVATE);
+        if (lastFrame || g_unloading.load(std::memory_order_relaxed)) break;
+        DwmFlush();
+
+        if (firstFrame) {
+            firstFrame = FALSE;
+            if (data->hFirstFrameShown) SetEvent(data->hFirstFrameShown);
+        }
+    }
+
+    if (data->isRising) {
+        if (data->hiddenByCloak) {
+            MacGenieSetCloak(data->hRealWnd, FALSE);
+        } else {
+            SetLayeredWindowAttributes(data->hRealWnd, 0, 255, LWA_ALPHA);
+            if (!(data->originalExStyle & WS_EX_LAYERED)) {
+                SetWindowLongPtrW(data->hRealWnd, GWL_EXSTYLE, data->originalExStyle);
+            }
+        }
+    }
+    MacGenieSetDwmTransitions(data->hRealWnd, TRUE);
+
+    SelectObject(hCanvasDC, hOldCanvas);
+    SelectObject(hSrcDibDC, hOldSrcDib);
+    SelectObject(hSrcDC, hOldSrc);
+    DeleteObject(hCanvas);
+    DeleteObject(hSrcDib);
+    DeleteObject(data->hBitmap);
+    DeleteDC(hCanvasDC);
+    DeleteDC(hSrcDibDC);
+    DeleteDC(hSrcDC);
+    ReleaseDC(NULL, hScreenDC);
+    DestroyWindow(hGhost);
+
+    if (data->hFirstFrameShown) {
+        SetEvent(data->hFirstFrameShown);
+        CloseHandle(data->hFirstFrameShown);
+    }
     {
         std::lock_guard<std::mutex> lock(g_CacheMutex);
         g_AnimActive.erase(data->hRealWnd);
@@ -697,9 +1133,15 @@ void StartMacGenieAnim(HWND hWnd, BOOL rising, LONG_PTR originalExStyle, BOOL cl
     g_workerCount.fetch_add(1, std::memory_order_relaxed);
     
     HANDLE hThread = NULL;
-    int animStyle = g_animStyle.load(std::memory_order_relaxed);
+    int animStyle = rising ? g_restoreAnimStyle.load(std::memory_order_relaxed) 
+                           : g_minimizeAnimStyle.load(std::memory_order_relaxed);
+    
     if (animStyle == 1) {
-        hThread = CreateThread(NULL, 0, ClothRippleAnimThread, data, 0, NULL);
+        hThread = CreateThread(NULL, 0, OriginalClothRippleAnimThread, data, 0, NULL);
+    } else if (animStyle == 2) {
+        hThread = CreateThread(NULL, 0, WobblyClothAnimThread, data, 0, NULL);
+    } else if (animStyle == 3) {
+        hThread = CreateThread(NULL, 0, OrigamiFoldAnimThread, data, 0, NULL);
     } else {
         hThread = CreateThread(NULL, 0, MacGenieAnimThread, data, 0, NULL);
     }
